@@ -57,6 +57,22 @@ func (d Decision) RedactFields() []string {
 	return out
 }
 
+// RedactPatterns is the redact_patterns obligation: pattern name -> regex,
+// applied to every string in the result.
+func (d Decision) RedactPatterns() map[string]string {
+	m, ok := d.Obligations["redact_patterns"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for name, v := range m {
+		if s, ok := v.(string); ok {
+			out[name] = s
+		}
+	}
+	return out
+}
+
 func (d Decision) MaxRows() int {
 	if v, ok := d.Obligations["max_rows"].(float64); ok {
 		return int(v)

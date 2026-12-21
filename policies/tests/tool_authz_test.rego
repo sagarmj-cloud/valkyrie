@@ -100,6 +100,33 @@ test_pii_obligations_for_profile_read if {
 	tool_authz.obligations.max_rows == 100 with input as inp
 }
 
+test_pii_read_carries_pattern_redaction if {
+	inp := object.union(base, {
+		"agent": {"id": "concierge-01", "role": "concierge"},
+		"tool": {"name": "profile.get_preferences", "risk_tier": 1, "data_classification": "pii", "args": {"customer_id": "c-42"}},
+	})
+	patterns := tool_authz.obligations.redact_patterns with input as inp
+	patterns == data.redact_patterns
+	count(patterns) > 0
+}
+
+test_no_pattern_redaction_outside_pii if {
+	obs := tool_authz.obligations with input as cart(["Margherita Pizza"])
+	not obs.redact_patterns
+}
+
+# The gateway withholds a result it cannot redact, so a bad pattern must fail here first.
+test_redact_patterns_are_valid_and_match if {
+	every _, p in data.redact_patterns {
+		regex.is_valid(p)
+	}
+	regex.match(data.redact_patterns.email, "reach me at jane.doe@example.com today")
+	regex.match(data.redact_patterns.phone, "call +1 (415) 555-0134")
+	regex.match(data.redact_patterns.card, "card 4111 1111 1111 1111")
+	not regex.match(data.redact_patterns.phone, "ordered 2026-10-10 at 19:30")
+	not regex.match(data.redact_patterns.card, "ordered 2026-10-10 at 19:30")
+}
+
 test_decision_object_shape if {
 	d := tool_authz.decision with input as cart(["Pesto Pasta"])
 	d.allow == false

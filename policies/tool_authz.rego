@@ -14,6 +14,8 @@
 #   data.roles[role]       { tools[], max_tier }
 #   data.menu[item]        { price_usd, vegetarian, allergens[] }
 #   data.limits            { max_delegation_depth, tip_rate }
+#   data.pii_redact[role]  field names to redact in PII results
+#   data.redact_patterns   { name: regex } applied to every string in PII results
 package valkyrie.tool_authz
 
 import rego.v1
@@ -130,6 +132,12 @@ cart_total(items) := sum([data.menu[i].price_usd | some i in items; data.menu[i]
 obligations["redact_fields"] := fields if {
 	input.tool.data_classification == "pii"
 	fields := data.pii_redact[input.agent.role]
+}
+
+# Free text can carry PII under any field name, so PII results are also
+# scanned for these patterns (name -> RE2 regex) wherever a string appears.
+obligations["redact_patterns"] := data.redact_patterns if {
+	input.tool.data_classification == "pii"
 }
 
 obligations["max_rows"] := data.max_rows[input.agent.role]

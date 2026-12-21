@@ -1,0 +1,5 @@
+{"name": "confidential result withheld from a role with no zone",
+ "rule": "valkyrie/data_egress/decision",
+ "input": {"agent": {"id": "partner-01", "role": "partner"}, "principal": {"sub": "jane", "tenant_id": "acme"},
+           "tool": {"name": "orders.place_order"}, "result": {"classification": "confidential"}},
+ "expect": {"allow": false, "deny_reason_contains": ["confidential_egress_blocked"]}}

@@ -96,7 +96,7 @@ valkyrie/
 ├── policies/
 │   ├── tool_authz.rego           PEP 3 — the one every call hits
 │   ├── delegation.rego           PEP 2 — supervisor → specialist
-│   ├── data_egress.rego          PEP 4 — result classification
+│   ├── data_egress.rego          PEP 4 — may this role receive a result of this classification
 │   ├── data.json                 roles, tiers, menu allergens, limits, policy_version
 │   └── tests/*_test.rego
 ├── controlplane/                 Go module `valkyrie/controlplane`, no external deps
@@ -272,12 +272,27 @@ Policies live in `policies/` and use OPA's v1 syntax (`import rego.v1`). The gat
 
 `customer`, `approval` and `budget` are optional context the agent attaches to the call (the REST face takes them as top-level fields; the MCP face takes them in `params._meta`). Rules that need them should fail closed when they are absent, as `missing_customer_context` does.
 
+### The result (PEP 4)
+
+Two things happen after a tool has run and before its result is returned.
+
+**Egress.** The gateway asks `valkyrie/data_egress/decision` with the caller and the classification from the tool's manifest:
+
+```json
+{ "agent": { "id": "partner-01", "role": "partner" }, "principal": { "sub": "jane.doe", "tenant_id": "acme" },
+  "tool": { "name": "orders.place_order" }, "result": { "classification": "confidential" } }
+```
+
+The destination zone is a fact about the role, `data.agent_zones[<role>]` (`internal` or `external`) in `data.json`, never something the request asserts. A role with no zone is external. External roles do not receive `confidential` or unclassified results. A blocked result comes back as `result_withheld` with the reason; `as_tool_message()` tells the model the call ran and must not be retried. Give every role that should see confidential results a zone when you bind it.
+
+**Redaction.** `redact_fields` replaces named JSON fields. `redact_patterns` (`data.redact_patterns`, name → RE2 regex; `card`, `email` and `phone` ship) is attached to every `pii` result and replaces matches with `[REDACTED:<name>]` in every string, so PII in free text is caught under any field name. JSON is walked value by value, so keys, numbers and structure are never touched. Patterns are heuristics: they miss PII that has no fixed shape (names, addresses) and can over-match long digit runs, which is why they apply to `pii` results only. A pattern that does not compile withholds the result, and `policies/tests` checks every pattern so that fails in CI first.
+
 ### Rules of the road
 
 - **`default allow := false`.** Always. A rule that does not fire is a deny.
 - **Put facts in data, logic in Rego.** Roles, tiers, allergens and limits are in `data.json` (and, in production, generated from the registry into a bundle). A tool owner changes a tier through a manifest PR; nobody edits Rego for that.
 - **One reason per rule.** `deny_reason contains "<snake_case_reason>"` or `sprintf("<reason>: %s", [...])`. The reason is what the agent reads to re-plan and what the audit log stores, so make it specific.
-- **Obligations are instructions to the gateway**, not to the server. The gateway implements `redact_fields` and `max_rows`; add a new obligation only together with its enforcement in `pipeline.applyObligations`.
+- **Obligations are instructions to the gateway**, not to the server. The gateway implements `redact_fields`, `redact_patterns` and `max_rows`; add a new obligation only together with its enforcement in `pipeline.applyObligations`.
 - **Test every rule both ways.** `policies/tests/` has one test per allow path and one per deny reason. Run `opa test policies -v`.
 
 ### Adding a rule
@@ -396,7 +411,7 @@ The gateway hands OPA all three as `input.principal`, `input.agent` and `input.c
 1. **PEP 1 — the ingress.** The supervisor arrives with a token the IdP issued for this user and this agent (`authn.JWKSVerifier`). In `VALKYRIE_ENV=prod` nothing else is accepted for a supervisor: there is no shared secret anyone could mint with.
 2. **PEP 2 — the handoff (`POST /v1/delegate`).** Before a supervisor delegates, it asks. The gateway evaluates `valkyrie/delegation/decision` with the caller and chain from the verified token and the target, task and budget from the request. On allow it **issues the specialist's token**: the parent's `sub` and `tenant_id`, the target's `agent_id` and `agent_role`, `chain = parent.chain + [parent.agent_id]`, a short TTL, signed with `VALKYRIE_DELEGATION_KEY`. On deny there is no token, so an unapproved handoff has nothing to act with. The verdict is audited as `delegate:<target>` with a decision id.
 3. **PEP 3 — the tool call.** `tool_authz` checks the role's tool binding and tier ceiling, tenant isolation on arguments, and chain integrity (`delegation_loop`: the agent is already in its own chain; `delegation_too_deep`: the chain is at `data.limits.max_delegation_depth`). The lease the gateway then mints for the upstream carries `sub` and `tenant_id`, so the server can authorize and audit at user level without trusting the arguments.
-4. **PEP 4 — the result.** Redaction and row caps by role, as before.
+4. **PEP 4 — the result.** `data_egress` decides whether this role may receive a result of the tool's classification; then field and pattern redaction and row caps by role. See [§ 6, The result](#the-result-pep-4).
 
 ### One request, end to end
 
@@ -463,7 +478,8 @@ specialist = GatewayClient(GATEWAY, res.token)   # never mint the specialist's t
 - **Fail closed everywhere.** OPA unreachable → `denied` with reason `policy_unavailable`. Registry missing a tool → `unknown_tool`. Schema violation → `invalid_arguments` before OPA is even asked.
 - **Deadline from the manifest.** `context.WithTimeout(ctx, limits.timeout_ms)` wraps the lease and the upstream call; a client disconnect cancels both.
 - **Lease lifetime = call lifetime.** `defer Broker.Revoke(...)` runs on every exit path, including timeouts (there is a test for this).
-- **Redaction** rewrites `structuredContent` and any text block that parses as JSON, recursively, for the fields OPA named. The audit event lists what was redacted.
+- **Redaction** rewrites `structuredContent` and any text block that parses as JSON, recursively, for the fields OPA named, then replaces every match of the `redact_patterns` regexes in every string of the result, JSON or plain text. The audit event lists what was redacted (`phone`, `pattern:email`).
+- **A result can be withheld.** After execution the gateway asks `valkyrie/data_egress/decision`. On deny, on an OPA error, or when an obligation cannot be enforced, the status is `result_withheld` (HTTP 403, `isError` on the MCP face) and no content is returned. The call did run, so the withheld result is stored under the idempotency key and a retry does not run it again.
 - **Idempotency cache** is in-process in dev. In production it is Redis keyed by `tenant|key` with the manifest TTL.
 
 ### Two faces

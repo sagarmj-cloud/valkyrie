@@ -9,18 +9,22 @@
 //  4. ask OPA (PEP 3) and enforce: deny / approval_required / allow + obligations
 //  5. lease a credential (signed lease, Vault, static secret, or none)
 //  6. execute upstream — MCP server or HTTP adapter — with a deadline from the manifest
-//  7. post-process (PEP 4: redaction, size limit), audit, metrics, revoke the lease
+//  7. post-process (PEP 4: egress policy, field and pattern redaction, size
+//     limit), audit, metrics, revoke the lease
 //
 // It is transport-agnostic: both /v1/tools/invoke and /mcp call Invoke.
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +52,8 @@ const (
 	StatusUnknownTool      Status = "unknown_tool"
 	StatusRateLimited      Status = "rate_limited"
 	StatusUpstreamError    Status = "upstream_error"
+	// StatusWithheld: the call ran, but PEP 4 would not release its result.
+	StatusWithheld Status = "result_withheld"
 )
 
 // Context carries per-call facts the policy needs beyond the caller identity.
@@ -314,10 +320,18 @@ func (p *Pipeline) Invoke(ctx context.Context, caller authn.Caller, tool string,
 		return res
 	}
 
-	// 7. post-process (PEP 4)
-	out, redacted := applyObligations(out, d, m)
-	res.Content, res.Redacted, ev.Redacted = out, redacted, redacted
-	res.Status = StatusOK
+	// 7. post-process (PEP 4). The call has run; what is decided here is
+	// whether, and in what form, its result may be returned. A withheld
+	// result is cached like any other so a retry cannot run the tool twice.
+	if reason := p.egress(ctx, caller, m); len(reason) > 0 {
+		res.Status, res.Reason, ev.DenyReason = StatusWithheld, reason, reason
+	} else if out, redacted, err := applyObligations(out, d, m); err != nil {
+		reason := []string{"obligation_unenforceable: " + err.Error()}
+		res.Status, res.Reason, ev.DenyReason = StatusWithheld, reason, reason
+	} else {
+		res.Content, res.Redacted, ev.Redacted = out, redacted, redacted
+		res.Status = StatusOK
+	}
 	if idemKey != "" && m.Idempotent {
 		if b, err := json.Marshal(res); err == nil {
 			ttl := time.Duration(m.Credentials.TTLSeconds) * time.Second
@@ -446,7 +460,37 @@ func (p *Pipeline) policyInput(caller authn.Caller, m registry.Manifest, args ma
 	return in
 }
 
-func applyObligations(out mcpjson.CallToolResult, d policy.Decision, m registry.Manifest) (mcpjson.CallToolResult, []string) {
+// egress asks the data-egress policy whether this caller may receive a result
+// of this tool's classification. It returns the reasons to withhold it, or nil
+// to release it. Fail closed: if the policy cannot be asked, the result stays.
+func (p *Pipeline) egress(ctx context.Context, caller authn.Caller, m registry.Manifest) []string {
+	in := map[string]any{
+		"agent":     map[string]any{"id": caller.AgentID, "role": caller.AgentRole},
+		"principal": map[string]any{"sub": caller.Subject, "tenant_id": caller.TenantID},
+		"tool":      map[string]any{"name": m.Name},
+		"result":    map[string]any{},
+	}
+	if m.DataClassification != "" {
+		in["result"] = map[string]any{"classification": m.DataClassification}
+	}
+	d, err := p.PDP.Decide(ctx, "valkyrie/data_egress/decision", in)
+	if err != nil {
+		p.Log.Warn("egress policy unavailable; withholding result", "tool", m.Name, "err", err)
+		return []string{"egress_policy_unavailable"}
+	}
+	if d.Allow {
+		return nil
+	}
+	if len(d.DenyReason) == 0 {
+		return []string{"egress_blocked"}
+	}
+	return d.DenyReason
+}
+
+// applyObligations returns the result as policy allows it to be seen. An
+// error means an obligation could not be enforced and the result must not be
+// returned at all.
+func applyObligations(out mcpjson.CallToolResult, d policy.Decision, m registry.Manifest) (mcpjson.CallToolResult, []string, error) {
 	fields := d.RedactFields()
 	var redacted []string
 	if len(fields) > 0 {
@@ -473,6 +517,13 @@ func applyObligations(out mcpjson.CallToolResult, d policy.Decision, m registry.
 			}
 		}
 	}
+	if pats := d.RedactPatterns(); len(pats) > 0 {
+		hits, err := redactPatterns(&out, pats)
+		if err != nil {
+			return mcpjson.CallToolResult{}, nil, err
+		}
+		redacted = append(redacted, hits...)
+	}
 	if max := d.MaxRows(); max > 0 {
 		if len(out.StructuredContent) > 0 {
 			var obj any
@@ -493,7 +544,105 @@ func applyObligations(out mcpjson.CallToolResult, d policy.Decision, m registry.
 			out.StructuredContent = nil
 		}
 	}
-	return out, dedupe(redacted)
+	return out, dedupe(redacted), nil
+}
+
+type namedPattern struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var patternCache sync.Map // regex source -> *regexp.Regexp
+
+// redactPatterns replaces every match of every pattern, in every string the
+// result carries, with [REDACTED:<name>]. JSON is walked value by value so a
+// match can never span structure or touch a key; anything else is treated as
+// plain text. Patterns run in name order, so the outcome is deterministic.
+func redactPatterns(out *mcpjson.CallToolResult, pats map[string]string) ([]string, error) {
+	names := make([]string, 0, len(pats))
+	for n := range pats {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	compiled := make([]namedPattern, 0, len(names))
+	for _, n := range names {
+		re, ok := patternCache.Load(pats[n])
+		if !ok {
+			c, err := regexp.Compile(pats[n])
+			if err != nil {
+				return nil, errors.New("redact_patterns")
+			}
+			re, _ = patternCache.LoadOrStore(pats[n], c)
+		}
+		compiled = append(compiled, namedPattern{n, re.(*regexp.Regexp)})
+	}
+	hit := map[string]bool{}
+	if b, ok := redactJSON(out.StructuredContent, compiled, hit); ok {
+		out.StructuredContent = b
+	}
+	for i, c := range out.Content {
+		if c.Type != "text" {
+			continue
+		}
+		if b, ok := redactJSON([]byte(c.Text), compiled, hit); ok {
+			out.Content[i].Text = string(b)
+		} else {
+			out.Content[i].Text = redactString(c.Text, compiled, hit)
+		}
+	}
+	var hits []string
+	for _, n := range names {
+		if hit[n] {
+			hits = append(hits, "pattern:"+n)
+		}
+	}
+	return hits, nil
+}
+
+// redactJSON reports ok=false when raw is not a JSON object or array, leaving
+// the caller to treat it as text.
+func redactJSON(raw []byte, pats []namedPattern, hit map[string]bool) ([]byte, bool) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || (t[0] != '{' && t[0] != '[') {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(t))
+	dec.UseNumber() // numbers pass through untouched
+	var v any
+	if dec.Decode(&v) != nil || dec.More() {
+		return nil, false
+	}
+	b, err := json.Marshal(redactValue(v, pats, hit))
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+func redactValue(v any, pats []namedPattern, hit map[string]bool) any {
+	switch t := v.(type) {
+	case string:
+		return redactString(t, pats, hit)
+	case map[string]any:
+		for k, val := range t {
+			t[k] = redactValue(val, pats, hit)
+		}
+	case []any:
+		for i, el := range t {
+			t[i] = redactValue(el, pats, hit)
+		}
+	}
+	return v
+}
+
+func redactString(s string, pats []namedPattern, hit map[string]bool) string {
+	for _, p := range pats {
+		if p.re.MatchString(s) {
+			hit[p.name] = true
+			s = p.re.ReplaceAllLiteralString(s, "[REDACTED:"+p.name+"]")
+		}
+	}
+	return s
 }
 
 // truncateRows caps every array in the object to max elements.

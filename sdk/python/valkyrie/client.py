@@ -31,6 +31,7 @@ class Status(str, Enum):
     UNKNOWN_TOOL = "unknown_tool"
     RATE_LIMITED = "rate_limited"
     UPSTREAM_ERROR = "upstream_error"
+    WITHHELD = "result_withheld"  # the call ran; policy did not release its result
 
 
 @dataclass
@@ -72,6 +73,9 @@ class InvokeResult:
             return self.text() or json.dumps(self.json())
         if self.status == Status.DENIED:
             return f"DENIED by policy: {'; '.join(self.reason)}. Choose a different action."
+        if self.status == Status.WITHHELD:
+            return ("RESULT WITHHELD: the call ran, but policy does not allow its result to be returned to you "
+                    f"({'; '.join(self.reason)}). Do not retry it.")
         if self.status == Status.APPROVAL_REQUIRED:
             return "APPROVAL REQUIRED: a human must approve this action before it can run."
         if self.status == Status.INVALID:

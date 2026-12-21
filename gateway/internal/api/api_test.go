@@ -51,6 +51,12 @@ func testServer(t *testing.T) (*httptest.Server, string) {
 			return policy.Decision{Allow: true, PolicyVersion: "v1"}
 		}
 		role := in["agent"].(map[string]any)["role"].(string)
+		if rule == "valkyrie/data_egress/decision" {
+			if role == "partner" && in["result"].(map[string]any)["classification"] == "confidential" {
+				return policy.Decision{Allow: false, DenyReason: []string{"confidential_egress_blocked"}, PolicyVersion: "v1"}
+			}
+			return policy.Decision{Allow: true, PolicyVersion: "v1"}
+		}
 		tool := in["tool"].(map[string]any)["name"].(string)
 		if role == "menu" && tool != "menu.search_menu" {
 			return policy.Decision{Allow: false, DenyReason: []string{"tool_not_bound_to_role"}}
@@ -218,5 +224,23 @@ func TestDelegatedTokenAuthenticatesTheSpecialist(t *testing.T) {
 	tools, _ := out["tools"].([]any)
 	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "menu.search_menu" {
 		t.Fatalf("specialist must be scoped to its role's tools: %v", out["tools"])
+	}
+}
+
+func TestWithheldResultOnBothFaces(t *testing.T) {
+	srv, _ := testServer(t)
+	tok, _ := authn.Sign([]byte("s"), map[string]any{"sub": "pat", "tenant_id": "acme", "agent_id": "p1", "agent_role": "partner", "exp": time.Now().Add(time.Hour).Unix()})
+
+	resp, out := do(t, srv, tok, "POST", "/v1/tools/invoke", `{"tool":"orders.create_cart","args":{"items":["Margherita"]}}`)
+	if resp.StatusCode != 403 || out["status"] != "result_withheld" || out["content"].(map[string]any)["content"] != nil {
+		t.Fatalf("REST: %d %v", resp.StatusCode, out)
+	}
+
+	_, out = do(t, srv, tok, "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orders.create_cart","arguments":{"items":["Margherita"]}}}`)
+	res := out["result"].(map[string]any)
+	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	if res["isError"] != true || !strings.HasPrefix(text, "RESULT WITHHELD") || !strings.Contains(text, "confidential_egress_blocked") ||
+		!strings.Contains(text, "Do not retry") || strings.Contains(text, `"ok":true`) {
+		t.Fatalf("MCP: %v", out)
 	}
 }
