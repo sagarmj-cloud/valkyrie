@@ -37,6 +37,18 @@ def test_invoke_maps_statuses(monkeypatch):
     assert ok.ok and ok.json()["eta_minutes"] == 35
 
 
+def test_withheld_result_is_a_status_not_an_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"status": "result_withheld", "reason": ["confidential_egress_blocked"]})
+
+    c = GatewayClient("http://gw", "tok")
+    c._http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://gw", headers={"Authorization": "Bearer tok"})
+    r = c.invoke("orders.place_order", {"cart_id": "c1"})
+    assert r.status == Status.WITHHELD and not r.ok
+    msg = r.as_tool_message()
+    assert msg.startswith("RESULT WITHHELD") and "confidential_egress_blocked" in msg and "Do not retry" in msg
+
+
 def test_as_tool_message_shapes():
     r = InvokeResult(status=Status.APPROVAL_REQUIRED)
     assert r.as_tool_message().startswith("APPROVAL REQUIRED")

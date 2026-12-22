@@ -11,6 +11,12 @@
     "menu": ["phone", "email", "address"],
     "ordering": ["phone", "email"]
   },
+  "redact_patterns": {
+    "card": "\\b(?:[0-9][ -]?){12,18}[0-9]\\b",
+    "email": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+    "phone": "(?:\\+?[0-9]{1,3}[ .-]?)?\\(?[0-9]{3}\\)?[ .-]?[0-9]{3}[ .-]?[0-9]{4}\\b"
+  },
+  "agent_zones": { "concierge": "internal", "menu": "internal", "ordering": "internal" },
   "max_rows": { "concierge": 100, "menu": 50, "ordering": 100 },
   "limits": { "max_delegation_depth": 4, "tip_rate": 0.15 },
   "menu": {

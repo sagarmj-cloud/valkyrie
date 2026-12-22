@@ -198,7 +198,7 @@ func statusFor(st pipeline.Status) int {
 	switch st {
 	case pipeline.StatusOK:
 		return http.StatusOK
-	case pipeline.StatusDenied:
+	case pipeline.StatusDenied, pipeline.StatusWithheld:
 		return http.StatusForbidden
 	case pipeline.StatusApprovalRequired:
 		return http.StatusAccepted
@@ -289,6 +289,9 @@ func toolError(res pipeline.Result) mcpjson.CallToolResult {
 	switch res.Status {
 	case pipeline.StatusDenied:
 		msg = "DENIED by policy: " + strings.Join(res.Reason, "; ") + ". Choose a different action."
+	case pipeline.StatusWithheld:
+		msg = "RESULT WITHHELD: the call ran, but policy does not allow its result to be returned to you (" +
+			strings.Join(res.Reason, "; ") + "). Do not retry it."
 	case pipeline.StatusApprovalRequired:
 		msg = "APPROVAL REQUIRED: a human must approve this action before it can run."
 	case pipeline.StatusInvalid:
